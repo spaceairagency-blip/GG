@@ -2,8 +2,9 @@
  * Survival module
  * ---------------
  * Manages player stats (health, hunger, thirst, stamina), a real inventory,
- * eat/drink prompts, building costs, sleep, and drives all related HUD
- * updates. Framework-agnostic (no Three.js needed).
+ * eat/drink prompts, the house system (build + upgrade), campfire cooking,
+ * sleep, and drives all related HUD updates. Framework-agnostic (no
+ * Three.js needed).
  */
 
 // Items that can be eaten/drunk directly from inventory, and their effect
@@ -13,23 +14,17 @@ const CONSUMABLES = {
   water: { restores: 'thirst', amount: 30, label: 'Water' },
 };
 
-// Building recipes: cost in inventory items
-export const BUILD_RECIPES = {
-  house: {
-    label: 'Wooden House',
-    cost: { wood: 40, stone: 10 },
-    description: 'A safe shelter. Sleeping near it is safer at night.',
-  },
-  campfire: {
-    label: 'Campfire',
-    cost: { wood: 10, stone: 5 },
-    description: 'Cook raw meat and light up the night.',
-  },
-  wall: {
-    label: 'Wood Wall',
-    cost: { wood: 15 },
-    description: 'Blocks off an area for protection.',
-  },
+// House tiers: cost to build tier 1, then cost to upgrade to each next tier
+export const HOUSE_TIERS = {
+  1: { label: 'Basic Hut', cost: { wood: 40, stone: 10 }, description: 'A simple shelter for the night.' },
+  2: { label: 'Wooden House', cost: { wood: 35, stone: 15 }, description: 'Adds a proper wooden floor.' },
+  3: { label: 'Reinforced House', cost: { wood: 30, stone: 40 }, description: 'Stone-trimmed and sturdier.' },
+};
+
+export const CAMPFIRE_RECIPE = {
+  label: 'Campfire',
+  cost: { wood: 10, stone: 5 },
+  description: 'Cook raw meat into food here.',
 };
 
 const TIPS = [
@@ -37,11 +32,12 @@ const TIPS = [
   "Sprint drains stamina fast — let it recover before sprinting again.",
   "Berries and cooked meat restore hunger. Water restores thirst.",
   "You can only sleep at night — find a safe spot first.",
-  "Build a campfire to cook raw meat into food that restores more hunger.",
+  "Hunt chickens for raw meat, then cook it at a campfire.",
   "Low health regenerates slowly if your hunger and thirst are both above 50%.",
   "Running out of hunger or thirst will start draining your health.",
   "Open your inventory to eat or drink directly from your stockpile.",
-  "Wood houses need 40 wood and 10 stone to build.",
+  "A basic hut needs 40 wood and 10 stone to build.",
+  "You can upgrade your house at its location for a stronger tier.",
   "Night drains hunger a little faster — stock up before dark.",
   "Sleeping skips straight to morning and restores some stamina.",
   "Keep an eye on the tip badge — it updates with helpful reminders.",
@@ -61,10 +57,9 @@ export class SurvivalSystem {
       stone: 0,
       berry: 0,
       water: 0,
+      rawMeat: 0,
       cookedMeat: 0,
     };
-
-    this.buildings = []; // { type, position }
 
     this.onDeath = onDeath;
     this.isDead = false;
@@ -89,6 +84,7 @@ export class SurvivalSystem {
       countStone: document.getElementById('count-stone'),
       countBerry: document.getElementById('count-berry'),
       countWater: document.getElementById('count-water'),
+      countRawMeat: document.getElementById('count-rawMeat'),
       countCookedMeat: document.getElementById('count-cookedMeat'),
       toastContainer: document.getElementById('toast-container'),
       daytimeIcon: document.getElementById('daytime-icon'),
@@ -136,31 +132,65 @@ export class SurvivalSystem {
     return true;
   }
 
-  /** Cook raw berries... not applicable; cooks meat if you add hunting later.
-   *  Included for extensibility with the campfire building. */
-  cookMeat(rawAmount = 1) {
-    // Placeholder hook for a future hunting/campfire cooking loop
-    this.inventory.cookedMeat += rawAmount;
+  /** Cook one raw meat into cooked meat (called when player interacts with a campfire) */
+  cookMeat() {
+    if (this.inventory.rawMeat <= 0) return false;
+    this.inventory.rawMeat -= 1;
+    this.inventory.cookedMeat += 1;
     this.updateInventoryUI();
+    this.showToast('Cooked Raw Meat into Cooked Meat!');
+    return true;
   }
 
-  // ---------- Building ----------
+  // ---------- House system ----------
 
-  canBuild(type) {
-    const recipe = BUILD_RECIPES[type];
-    if (!recipe) return false;
-    return this.hasEnough(recipe.cost);
+  canBuildHouse() {
+    return this.hasEnough(HOUSE_TIERS[1].cost);
   }
 
-  build(type, position) {
-    const recipe = BUILD_RECIPES[type];
-    if (!recipe) return false;
-    if (!this.spendItems(recipe.cost)) {
-      this.showToast(`Not enough materials for ${recipe.label}`);
+  buildHouse() {
+    if (!this.spendItems(HOUSE_TIERS[1].cost)) {
+      this.showToast('Not enough materials for a house.');
       return false;
     }
-    this.buildings.push({ type, position });
-    this.showToast(`Built ${recipe.label}!`);
+    this.showToast(`Built ${HOUSE_TIERS[1].label}!`);
+    return true;
+  }
+
+  canUpgradeHouse(currentTier) {
+    const nextTier = HOUSE_TIERS[currentTier + 1];
+    if (!nextTier) return false;
+    return this.hasEnough(nextTier.cost);
+  }
+
+  upgradeHouseCost(currentTier) {
+    const nextTier = HOUSE_TIERS[currentTier + 1];
+    return nextTier ? nextTier.cost : null;
+  }
+
+  spendUpgrade(currentTier) {
+    const nextTier = HOUSE_TIERS[currentTier + 1];
+    if (!nextTier) return false;
+    if (!this.spendItems(nextTier.cost)) {
+      this.showToast('Not enough materials to upgrade.');
+      return false;
+    }
+    this.showToast(`Upgraded to ${nextTier.label}!`);
+    return true;
+  }
+
+  // ---------- Campfire ----------
+
+  canBuildCampfire() {
+    return this.hasEnough(CAMPFIRE_RECIPE.cost);
+  }
+
+  buildCampfire() {
+    if (!this.spendItems(CAMPFIRE_RECIPE.cost)) {
+      this.showToast('Not enough materials for a campfire.');
+      return false;
+    }
+    this.showToast(`Built ${CAMPFIRE_RECIPE.label}!`);
     return true;
   }
 
@@ -266,15 +296,17 @@ export class SurvivalSystem {
     }
   }
 
-  _nextTip(forceShow = false) {
+  _nextTip() {
     let contextualTip = null;
 
     // Prioritize contextual, situation-aware tips over the rotation
     if (this.stats.hunger < 25 && this.inventory.berry === 0 && this.inventory.cookedMeat === 0) {
-      contextualTip = "You're low on food and have none stored — find a berry bush!";
+      contextualTip = "You're low on food and have none stored — find a berry bush or hunt a chicken!";
     } else if (this.stats.thirst < 25 && this.inventory.water === 0) {
       contextualTip = "You're low on water and have none stored — find a pond!";
-    } else if (this.canBuild('house') && this.buildings.filter(b => b.type === 'house').length === 0) {
+    } else if (this.inventory.rawMeat > 0) {
+      contextualTip = 'You have raw meat — cook it at a campfire before eating it.';
+    } else if (this.canBuildHouse()) {
       contextualTip = 'You have enough materials to build a house!';
     } else if (this.stats.stamina < 15) {
       contextualTip = 'Stamina is low — stop sprinting and let it recover.';
@@ -303,6 +335,7 @@ export class SurvivalSystem {
     this.dom.countStone.textContent = this.inventory.stone;
     this.dom.countBerry.textContent = this.inventory.berry;
     this.dom.countWater.textContent = this.inventory.water;
+    if (this.dom.countRawMeat) this.dom.countRawMeat.textContent = this.inventory.rawMeat;
     this.dom.countCookedMeat.textContent = this.inventory.cookedMeat;
   }
 
@@ -334,8 +367,7 @@ export class SurvivalSystem {
 
   reset() {
     this.stats = { health: 100, hunger: 100, thirst: 100, stamina: 100 };
-    this.inventory = { wood: 0, stone: 0, berry: 0, water: 0, cookedMeat: 0 };
-    this.buildings = [];
+    this.inventory = { wood: 0, stone: 0, berry: 0, water: 0, rawMeat: 0, cookedMeat: 0 };
     this.isDead = false;
     this.isSleeping = false;
     this.elapsedTime = 0;
