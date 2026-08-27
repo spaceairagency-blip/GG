@@ -231,7 +231,14 @@ function toggleModal(modal, forceOpen) {
   }
 }
 
-inventoryToggleBtn.addEventListener('click', () => toggleModal(inventoryModal, true));
+inventoryToggleBtn.addEventListener('mousedown', (e) => {
+  e.stopPropagation();
+  if (player.isLocked()) player.unlock();
+});
+inventoryToggleBtn.addEventListener('click', (e) => {
+  e.stopPropagation();
+  toggleModal(inventoryModal, true);
+});
 document.querySelectorAll('.modal-close').forEach((btn) => {
   btn.addEventListener('click', () => {
     const targetId = btn.getAttribute('data-close');
@@ -287,14 +294,30 @@ function tryPlaceBuilding() {
   activeBuildType = null;
 }
 
-buildToggleBtn.addEventListener('click', () => toggleModal(buildModal, true));
+// NOTE: while pointer lock is active there is no free OS cursor, so plain
+// 'click' events on on-screen HUD buttons never land. We unlock pointer lock
+// on 'mousedown' (which still fires while locked) before the click completes,
+// so the button becomes clickable. Keyboard shortcuts are provided as a
+// reliable backup for every action below.
+function unlockBeforeClick(el, handler) {
+  el.addEventListener('mousedown', (e) => {
+    e.stopPropagation();
+    if (player.isLocked()) player.unlock();
+  });
+  el.addEventListener('click', (e) => {
+    e.stopPropagation();
+    handler();
+  });
+}
+
+unlockBeforeClick(buildToggleBtn, () => toggleModal(buildModal, true));
 
 // ---------- Eat / Drink prompts ----------
-eatPromptBtn.addEventListener('click', () => survival.eatFood());
-drinkPromptBtn.addEventListener('click', () => survival.drinkWater());
+unlockBeforeClick(eatPromptBtn, () => { survival.eatFood(); player.lock(); });
+unlockBeforeClick(drinkPromptBtn, () => { survival.drinkWater(); player.lock(); });
 
 // ---------- Sleep ----------
-sleepBtn.addEventListener('click', () => {
+function trySleep() {
   const isDaytime = world.isDaytime();
   if (!survival.canSleep(isDaytime)) return;
 
@@ -310,6 +333,13 @@ sleepBtn.addEventListener('click', () => {
     survival.applySleepRecovery();
     hud.classList.remove('sleeping');
   }, 900);
+}
+
+unlockBeforeClick(sleepBtn, () => { trySleep(); player.lock(); });
+
+// Keyboard fallbacks: F to sleep (when available), B already opens build menu
+document.addEventListener('keydown', (e) => {
+  if (e.code === 'KeyF') trySleep();
 });
 
 // ---------- Resize handling ----------
