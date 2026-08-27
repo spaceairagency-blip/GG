@@ -5,8 +5,9 @@ import { PointerLockControls } from 'three/addons/controls/PointerLockControls.j
  * Player module
  * -------------
  * First-person camera controller with WASD movement, jumping, sprinting,
- * gravity, simple collision with resources, and resource gathering via
- * raycasting from the camera center.
+ * gravity, horizontal collision against world.collidables (trees, rocks,
+ * houses, etc.), and resource gathering via raycasting from the camera
+ * center.
  */
 
 export class Player {
@@ -23,6 +24,7 @@ export class Player {
     this.isSprinting = false;
 
     this.height = 1.7;
+    this.radius = 0.4; // horizontal collision radius
     this.walkSpeed = 5.0;
     this.sprintSpeed = 8.5;
     this.jumpStrength = 7.0;
@@ -107,6 +109,28 @@ export class Player {
     return null;
   }
 
+  /** Find the chicken currently in crosshair range, if any (for hunting) */
+  getTargetedChicken() {
+    this.raycaster.setFromCamera(new THREE.Vector2(0, 0), this.camera);
+    const meshes = this.world.chickens
+      .filter(c => c.alive)
+      .map(c => c.mesh);
+
+    const hits = this.raycaster.intersectObjects(meshes, true);
+    if (hits.length === 0) return null;
+
+    const hitObj = hits[0];
+    if (hitObj.distance > this.gatherRange) return null;
+
+    let obj = hitObj.object;
+    while (obj) {
+      const found = this.world.chickens.find(c => c.mesh === obj);
+      if (found) return found;
+      obj = obj.parent;
+    }
+    return null;
+  }
+
   /** Returns a placement point in front of the player, on the ground, for building */
   getBuildPlacement(distance = 5) {
     const obj = this.getObject();
@@ -143,8 +167,20 @@ export class Player {
     if (this.move.forward || this.move.backward) this.velocity.z -= this.direction.z * speed * 10.0 * delta;
     if (this.move.left || this.move.right) this.velocity.x -= this.direction.x * speed * 10.0 * delta;
 
-    obj.translateX(-this.velocity.x * delta);
-    obj.translateZ(this.velocity.z * delta);
+    // Compute the intended horizontal move as a world-space delta, then
+    // resolve it against collidables per-axis so sliding along walls works.
+    const forwardVec = new THREE.Vector3();
+    obj.getWorldDirection(forwardVec);
+    forwardVec.y = 0;
+    forwardVec.normalize();
+    const rightVec = new THREE.Vector3().crossVectors(forwardVec, new THREE.Vector3(0, 1, 0)).negate();
+
+    const moveX = rightVec.multiplyScalar(-this.velocity.x * delta);
+    const moveZ = forwardVec.multiplyScalar(this.velocity.z * delta);
+
+    this._tryMove(obj, moveX.x, moveX.z);
+    this._tryMove(obj, moveZ.x, moveZ.z);
+
     obj.position.y += this.velocity.y * delta;
 
     // Ground collision using world height sampling
@@ -161,5 +197,38 @@ export class Player {
     obj.position.z = THREE.MathUtils.clamp(obj.position.z, -boundary, boundary);
 
     return this.isSprinting;
+  }
+
+  /** Attempts to move by (dx, dz); blocked (per-axis) if it would intersect a collidable. */
+  _tryMove(obj, dx, dz) {
+    const nextX = obj.position.x + dx;
+    const nextZ = obj.position.z + dz;
+
+    if (!this._collidesAt(nextX, obj.position.z)) {
+      obj.position.x = nextX;
+    }
+    if (!this._collidesAt(obj.position.x, nextZ)) {
+      obj.position.z = nextZ;
+    }
+  }
+
+  _collidesAt(x, z) {
+    const collidables = this.world.collidables;
+    if (!collidables || collidables.length === 0) return false;
+
+    for (const obj of collidables) {
+      if (!obj.userData._collisionRadius) {
+        // Cache a horizontal collision radius per object, computed once from its bounding box
+        const box = new THREE.Box3().setFromObject(obj);
+        const size = new THREE.Vector3();
+        box.getSize(size);
+        obj.userData._collisionRadius = Math.max(size.x, size.z) * 0.5;
+      }
+      const r = obj.userData._collisionRadius + this.radius;
+      const dx = x - obj.position.x;
+      const dz = z - obj.position.z;
+      if (dx * dx + dz * dz < r * r) return true;
+    }
+    return false;
   }
 }
