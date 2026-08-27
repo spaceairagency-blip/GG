@@ -1,15 +1,16 @@
 import * as THREE from 'three';
 import { World } from './world.js';
 import { Player } from './player.js';
-import { SurvivalSystem, BUILD_RECIPES } from './survival.js';
+import { SurvivalSystem, HOUSE_TIERS, CAMPFIRE_RECIPE } from './survival.js';
 
 /**
  * main.js
  * -------
  * Bootstraps the renderer, scene, camera, and ties together World,
  * Player, and SurvivalSystem into the game loop. Handles UI screens
- * (loading, menu, death, HUD), gathering, the inventory modal, the
- * build menu + placement flow, eat/drink prompts, and sleep.
+ * (loading, menu, death, HUD), gathering, hunting chickens, the
+ * inventory modal, the build menu (house + campfire) + placement flow,
+ * house upgrades, campfire cooking, eat/drink prompts, and sleep.
  */
 
 // ---------- DOM refs ----------
@@ -32,9 +33,16 @@ const buildModal = document.getElementById('build-modal');
 const buildGrid = document.getElementById('build-grid');
 const buildToggleBtn = document.getElementById('build-toggle-btn');
 
+const houseModal = document.getElementById('house-modal');
+const houseModalTitle = document.getElementById('house-modal-title');
+const houseModalInfo = document.getElementById('house-modal-info');
+const houseUpgradeBtn = document.getElementById('house-upgrade-btn');
+
 const eatPromptBtn = document.getElementById('eat-prompt');
 const drinkPromptBtn = document.getElementById('drink-prompt');
 const sleepBtn = document.getElementById('sleep-btn');
+
+const ALL_MODALS = [inventoryModal, buildModal, houseModal];
 
 // ---------- Renderer / Scene / Camera ----------
 const renderer = new THREE.WebGLRenderer({ antialias: true });
@@ -66,10 +74,10 @@ let lastIsDaytime = world.isDaytime();
 
 const survival = new SurvivalSystem(onPlayerDeath);
 
-// Which build recipe is currently selected for placement (null = not building)
+// Build-placement mode: null, or 'house' / 'campfire'
 let activeBuildType = null;
 
-// finish "loading" shortly after setup (gives GLTF loader a moment to try the field model)
+// finish "loading" shortly after setup (gives GLTF loaders a moment to try the field/chicken models)
 setTimeout(() => {
   clearInterval(loadingInterval);
   progressFill.style.width = '100%';
@@ -97,7 +105,8 @@ player.controls.addEventListener('lock', () => {
 });
 
 player.controls.addEventListener('unlock', () => {
-  if (!survival.isDead && inventoryModal.classList.contains('hidden') && buildModal.classList.contains('hidden')) {
+  const anyModalOpen = ALL_MODALS.some((m) => !m.classList.contains('hidden'));
+  if (!survival.isDead && !anyModalOpen) {
     hud.classList.add('hidden');
     menuOverlay.classList.remove('hidden');
   }
@@ -119,9 +128,23 @@ function restartGame() {
   activeBuildType = null;
 }
 
-// ---------- Gathering interaction ----------
+// ---------- Gathering & hunting interaction ----------
 function tryGather() {
   if (!player.isLocked() || survival.isDead) return;
+
+  // Prefer a chicken kill if one is targeted, otherwise gather resources
+  const chicken = player.getTargetedChicken();
+  if (chicken) {
+    const died = world.hitChicken(chicken, 1);
+    if (died) {
+      survival.addItem('rawMeat', 1);
+      survival.showToast('+1 Raw Meat');
+    } else {
+      survival.showToast('Hit!');
+    }
+    return;
+  }
+
   const target = player.getTargetedResource();
   if (!target) return;
 
@@ -146,7 +169,7 @@ function capitalize(s) {
   return s.charAt(0).toUpperCase() + s.slice(1);
 }
 
-document.addEventListener('click', (e) => {
+document.addEventListener('click', () => {
   if (!player.isLocked()) return;
 
   // If in build-placement mode, place the structure instead of gathering
@@ -159,24 +182,73 @@ document.addEventListener('click', (e) => {
 });
 
 document.addEventListener('keydown', (e) => {
-  if (e.code === 'KeyE') tryGather();
+  if (e.code === 'KeyE') tryInteractOrGather();
   if (e.code === 'KeyI') toggleModal(inventoryModal, true);
   if (e.code === 'KeyB') toggleModal(buildModal, true);
   if (e.code === 'Escape') {
     cancelBuildMode();
-    toggleModal(inventoryModal, false);
-    toggleModal(buildModal, false);
+    ALL_MODALS.forEach((m) => toggleModal(m, false));
   }
 });
 
-// ---------- Interact prompt (crosshair feedback) ----------
+// ---------- E key: gather, or interact with nearby house/campfire ----------
+function tryInteractOrGather() {
+  if (!player.isLocked() || survival.isDead) return;
+
+  const playerPos = player.getObject().position;
+  const nearHouse = world.getNearestHouse(playerPos, 6);
+  if (nearHouse) {
+    openHouseModal(nearHouse);
+    return;
+  }
+
+  const nearCampfire = world.getNearestCampfire(playerPos, 5);
+  if (nearCampfire) {
+    if (survival.inventory.rawMeat > 0) {
+      survival.cookMeat();
+    } else {
+      survival.showToast('No raw meat to cook.');
+    }
+    return;
+  }
+
+  tryGather();
+}
+
+// ---------- Interact prompt (crosshair / proximity feedback) ----------
 function updateInteractPrompt() {
   if (!player.isLocked() || activeBuildType) {
     interactPrompt.classList.add('hidden');
     return;
   }
+
+  const playerPos = player.getObject().position;
+  const nearHouse = world.getNearestHouse(playerPos, 6);
+  if (nearHouse) {
+    interactPrompt.textContent = 'Press E to view your house';
+    interactPrompt.classList.remove('hidden');
+    return;
+  }
+
+  const nearCampfire = world.getNearestCampfire(playerPos, 5);
+  if (nearCampfire) {
+    interactPrompt.textContent = survival.inventory.rawMeat > 0
+      ? 'Press E to cook raw meat'
+      : 'Campfire (no raw meat to cook)';
+    interactPrompt.classList.remove('hidden');
+    return;
+  }
+
+  const chicken = player.getTargetedChicken();
+  if (chicken) {
+    interactPrompt.textContent = 'Press E or click to hunt';
+    interactPrompt.classList.remove('hidden');
+    return;
+  }
+
   const target = player.getTargetedResource();
   if (target && (!target.gathered || target.infinite)) {
+    interactPrompt.textContent = 'Press E to interact';
     interactPrompt.classList.remove('hidden');
   } else {
     interactPrompt.classList.add('hidden');
@@ -185,12 +257,16 @@ function updateInteractPrompt() {
 
 // ---------- Inventory modal ----------
 const INVENTORY_DISPLAY = [
-  { key: 'wood', icon: '🪵', name: 'Wood', edible: false },
-  { key: 'stone', icon: '🪨', name: 'Stone', edible: false },
+  { key: 'wood', name: 'Wood', edible: false, iconType: 'wood' },
+  { key: 'stone', name: 'Stone', edible: false, iconType: 'stone' },
   { key: 'berry', icon: '🍓', name: 'Berries', edible: true, action: 'eat' },
   { key: 'water', icon: '💧', name: 'Water', edible: true, action: 'drink' },
+  { key: 'rawMeat', icon: '🥩', name: 'Raw Meat', edible: false },
   { key: 'cookedMeat', icon: '🍖', name: 'Cooked Meat', edible: true, action: 'eat' },
 ];
+
+const WOOD_SVG = '<svg viewBox="0 0 24 24" width="28" height="28"><rect x="2" y="9" width="20" height="6" rx="2" fill="#a9724b" stroke="#6b4226" stroke-width="1"/><ellipse cx="3.2" cy="12" rx="1.2" ry="2.4" fill="#c98f63" stroke="#6b4226" stroke-width="0.6"/><ellipse cx="20.8" cy="12" rx="1.2" ry="2.4" fill="#c98f63" stroke="#6b4226" stroke-width="0.6"/></svg>';
+const STONE_SVG = '<svg viewBox="0 0 24 24" width="28" height="28"><path d="M4 14l2-6 5-3 5 2 4 3-1 6-6 3-6-1z" fill="#9a9a9a" stroke="#6d6d6d" stroke-width="1"/></svg>';
 
 function renderInventoryModal() {
   inventoryGrid.innerHTML = '';
@@ -198,8 +274,11 @@ function renderInventoryModal() {
     const count = survival.inventory[item.key] || 0;
     const div = document.createElement('div');
     div.className = 'modal-item' + (item.edible && count > 0 ? '' : item.edible ? ' disabled' : '');
+    const iconHtml = item.iconType === 'wood' ? WOOD_SVG
+      : item.iconType === 'stone' ? STONE_SVG
+      : `<span class="item-icon">${item.icon}</span>`;
     div.innerHTML = `
-      <span class="item-icon">${item.icon}</span>
+      ${iconHtml}
       <span class="item-name">${item.name}</span>
       <span class="item-count">x${count}</span>
     `;
@@ -240,6 +319,7 @@ inventoryToggleBtn.addEventListener('click', (e) => {
   toggleModal(inventoryModal, true);
 });
 document.querySelectorAll('.modal-close').forEach((btn) => {
+  btn.addEventListener('mousedown', (e) => e.stopPropagation());
   btn.addEventListener('click', () => {
     const targetId = btn.getAttribute('data-close');
     document.getElementById(targetId).classList.add('hidden');
@@ -247,30 +327,47 @@ document.querySelectorAll('.modal-close').forEach((btn) => {
   });
 });
 
-// ---------- Build menu ----------
+// ---------- Build menu (House + Campfire) ----------
 function renderBuildModal() {
   buildGrid.innerHTML = '';
-  for (const [type, recipe] of Object.entries(BUILD_RECIPES)) {
-    const canAfford = survival.hasEnough(recipe.cost);
-    const costText = Object.entries(recipe.cost).map(([k, v]) => `${v} ${k}`).join(', ');
 
-    const div = document.createElement('div');
-    div.className = 'modal-item' + (canAfford ? '' : ' disabled');
-    const icon = type === 'house' ? '🏠' : type === 'campfire' ? '🔥' : '🧱';
-    div.innerHTML = `
-      <span class="item-icon">${icon}</span>
-      <span class="item-name">${recipe.label}</span>
-      <span class="item-cost">${costText}</span>
-    `;
-    div.addEventListener('click', () => {
-      if (!canAfford) return;
-      activeBuildType = type;
-      buildModal.classList.add('hidden');
-      player.lock();
-      survival.showToast(`Selected ${recipe.label} — click in the world to place it.`);
-    });
-    buildGrid.appendChild(div);
-  }
+  // House (tier 1 hut — upgrades happen later via the house modal)
+  const houseCanAfford = survival.canBuildHouse();
+  const houseDiv = document.createElement('div');
+  houseDiv.className = 'modal-item' + (houseCanAfford ? '' : ' disabled');
+  const houseCostText = Object.entries(HOUSE_TIERS[1].cost).map(([k, v]) => `${v} ${k}`).join(', ');
+  houseDiv.innerHTML = `
+    <span class="item-icon">🏠</span>
+    <span class="item-name">${HOUSE_TIERS[1].label}</span>
+    <span class="item-cost">${houseCostText}</span>
+  `;
+  houseDiv.addEventListener('click', () => {
+    if (!houseCanAfford) return;
+    activeBuildType = 'house';
+    buildModal.classList.add('hidden');
+    player.lock();
+    survival.showToast('Selected House — click in the world to place it.');
+  });
+  buildGrid.appendChild(houseDiv);
+
+  // Campfire
+  const campfireCanAfford = survival.canBuildCampfire();
+  const campfireDiv = document.createElement('div');
+  campfireDiv.className = 'modal-item' + (campfireCanAfford ? '' : ' disabled');
+  const campfireCostText = Object.entries(CAMPFIRE_RECIPE.cost).map(([k, v]) => `${v} ${k}`).join(', ');
+  campfireDiv.innerHTML = `
+    <span class="item-icon">🔥</span>
+    <span class="item-name">${CAMPFIRE_RECIPE.label}</span>
+    <span class="item-cost">${campfireCostText}</span>
+  `;
+  campfireDiv.addEventListener('click', () => {
+    if (!campfireCanAfford) return;
+    activeBuildType = 'campfire';
+    buildModal.classList.add('hidden');
+    player.lock();
+    survival.showToast('Selected Campfire — click in the world to place it.');
+  });
+  buildGrid.appendChild(campfireDiv);
 }
 
 function cancelBuildMode() {
@@ -279,26 +376,70 @@ function cancelBuildMode() {
 
 function tryPlaceBuilding() {
   if (!activeBuildType) return;
-  const recipe = BUILD_RECIPES[activeBuildType];
-  if (!recipe || !survival.hasEnough(recipe.cost)) {
-    survival.showToast('Not enough materials.');
-    activeBuildType = null;
-    return;
-  }
 
   const { position, yaw } = player.getBuildPlacement(5);
-  const spent = survival.build(activeBuildType, position);
-  if (spent) {
-    world.placeBuilding(activeBuildType, position, yaw);
+
+  if (activeBuildType === 'house') {
+    if (!survival.canBuildHouse()) {
+      survival.showToast('Not enough materials.');
+      activeBuildType = null;
+      return;
+    }
+    survival.buildHouse();
+    world.placeHouse(position, yaw);
+  } else if (activeBuildType === 'campfire') {
+    if (!survival.canBuildCampfire()) {
+      survival.showToast('Not enough materials.');
+      activeBuildType = null;
+      return;
+    }
+    survival.buildCampfire();
+    world.placeCampfire(position, yaw);
   }
+
   activeBuildType = null;
 }
 
+// ---------- House modal (view / upgrade) ----------
+let openHouseBuilding = null;
+
+function openHouseModal(building) {
+  openHouseBuilding = building;
+  const tierInfo = HOUSE_TIERS[building.tier];
+  houseModalTitle.textContent = `${tierInfo.label} (Tier ${building.tier})`;
+
+  const nextTier = HOUSE_TIERS[building.tier + 1];
+  if (nextTier) {
+    const costText = Object.entries(nextTier.cost).map(([k, v]) => `${v} ${k}`).join(', ');
+    houseModalInfo.textContent = `Upgrade to ${nextTier.label}: ${costText}`;
+    houseUpgradeBtn.textContent = `Upgrade to ${nextTier.label}`;
+    houseUpgradeBtn.disabled = !survival.canUpgradeHouse(building.tier);
+    houseUpgradeBtn.classList.remove('hidden');
+  } else {
+    houseModalInfo.textContent = 'This house is fully upgraded.';
+    houseUpgradeBtn.classList.add('hidden');
+  }
+
+  houseModal.classList.remove('hidden');
+  player.unlock();
+}
+
+houseUpgradeBtn.addEventListener('mousedown', (e) => e.stopPropagation());
+houseUpgradeBtn.addEventListener('click', () => {
+  if (!openHouseBuilding) return;
+  if (!survival.canUpgradeHouse(openHouseBuilding.tier)) return;
+
+  if (survival.spendUpgrade(openHouseBuilding.tier)) {
+    world.upgradeHouse(openHouseBuilding);
+    openHouseModal(openHouseBuilding); // refresh modal with new tier info
+  }
+});
+
 // NOTE: while pointer lock is active there is no free OS cursor, so plain
-// 'click' events on on-screen HUD buttons never land. We unlock pointer lock
-// on 'mousedown' (which still fires while locked) before the click completes,
-// so the button becomes clickable. Keyboard shortcuts are provided as a
-// reliable backup for every action below.
+// 'click' events on on-screen HUD buttons never land reliably. We unlock
+// pointer lock on 'mousedown' (which still fires while locked) before the
+// click completes, so the button becomes clickable. Keyboard shortcuts
+// are provided as a reliable backup for every action below.
 function unlockBeforeClick(el, handler) {
   el.addEventListener('mousedown', (e) => {
     e.stopPropagation();
@@ -322,22 +463,20 @@ function trySleep() {
   if (!survival.canSleep(isDaytime)) return;
 
   survival.isSleeping = true;
-  hud.classList.add('sleeping');
 
-  // Fade to a brief "sleeping" pause, then jump to morning (time fraction 0.28 = just past sunrise)
+  // Brief "sleeping" pause, then jump to morning (time fraction 0.28 = just past sunrise)
   setTimeout(() => {
     world.setTime(0.28);
     dayNumber++;
     lastIsDaytime = true;
     survival.isSleeping = false;
     survival.applySleepRecovery();
-    hud.classList.remove('sleeping');
   }, 900);
 }
 
 unlockBeforeClick(sleepBtn, () => { trySleep(); player.lock(); });
 
-// Keyboard fallbacks: F to sleep (when available), B already opens build menu
+// Keyboard fallback: F to sleep (when available)
 document.addEventListener('keydown', (e) => {
   if (e.code === 'KeyF') trySleep();
 });
@@ -356,8 +495,10 @@ function animate() {
   requestAnimationFrame(animate);
   const delta = Math.min(clock.getDelta(), 0.1);
 
+  const playerPos = player.getObject().position;
+
   if (!survival.isSleeping) {
-    world.update(delta);
+    world.update(delta, playerPos);
   }
 
   const isDaytime = world.isDaytime();
