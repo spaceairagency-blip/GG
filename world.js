@@ -23,8 +23,10 @@ import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
  */
 
 export const FIELD_MODEL_PATH = 'assets/field/scene.gltf';
+export const CHICKEN_MODEL_PATH = 'assets/chicken/scene.gltf';
 const FIELD_TARGET_SPAN = 360; // desired width/depth (units) after normalizing scale
 const FIELD_TERRAIN_NODE_NAMES = ['Ground', 'Road', 'Dragon_platform'];
+const CHICKEN_TARGET_SIZE = 0.9; // desired height (units) after normalizing scale
 
 export class World {
   constructor(scene) {
@@ -33,6 +35,10 @@ export class World {
     this.collidables = [];     // objects the player collides with
     this.usingCustomField = false;
     this.terrainMeshes = [];   // custom field's walkable surfaces, once loaded
+    this.buildings = [];       // placed house-system structures
+
+    this.chickens = [];        // huntable chicken NPCs
+    this._chickenTemplate = null; // cached loaded chicken mesh, cloned per spawn
 
     this.clock = new THREE.Clock();
     this.dayLength = 240; // seconds per full day/night cycle
@@ -44,6 +50,7 @@ export class World {
     this._loadFieldModel();
     this._scatterResources();
     this._scatterWater();
+    this._loadChickenModel();
   }
 
   _setupLighting() {
@@ -312,7 +319,7 @@ export class World {
     return group;
   }
 
-  update(delta) {
+  update(delta, playerPos) {
     // Day/night cycle
     this.time += delta / this.dayLength;
     if (this.time > 1) this.time -= 1;
@@ -330,6 +337,8 @@ export class World {
         }
       }
     }
+
+    if (playerPos) this._updateChickens(delta, playerPos);
   }
 
   _applyTimeOfDay() {
@@ -367,48 +376,249 @@ export class World {
     return this.time > 0.22 && this.time < 0.78;
   }
 
-  // ---------- Building placement ----------
+  // ---------- Chickens (huntable NPCs) ----------
 
-  /** Places a simple procedural building mesh at the given position, facing the given yaw */
-  placeBuilding(type, position, yaw = 0) {
-    let mesh;
-    switch (type) {
-      case 'house': mesh = this._createHouse(); break;
-      case 'campfire': mesh = this._createCampfire(); break;
-      case 'wall': mesh = this._createWall(); break;
-      default: mesh = this._createWall();
+  _loadChickenModel() {
+    const loader = new GLTFLoader();
+    loader.load(
+      CHICKEN_MODEL_PATH,
+      (gltf) => {
+        const template = gltf.scene;
+        template.traverse((child) => {
+          if (child.isMesh) {
+            child.castShadow = true;
+            child.receiveShadow = true;
+          }
+        });
+
+        // Normalize scale so the chicken is a sensible small size
+        const box = new THREE.Box3().setFromObject(template);
+        const size = new THREE.Vector3();
+        box.getSize(size);
+        const largest = Math.max(size.x, size.y, size.z) || 1;
+        const scale = CHICKEN_TARGET_SIZE / largest;
+        template.scale.setScalar(scale);
+
+        // Recompute box after scaling to know its own local vertical offset
+        const box2 = new THREE.Box3().setFromObject(template);
+        template.userData.footOffset = -box2.min.y; // lift so feet sit at y=0 when placed
+
+        this._chickenTemplate = template;
+        this._spawnChickens();
+        console.log('[World] Chicken model loaded — scale factor:', scale.toFixed(4));
+      },
+      undefined,
+      (err) => {
+        console.log('[World] Chicken model failed to load — no huntable chickens this session.', err);
+      }
+    );
+  }
+
+  _spawnChickens(count = 14) {
+    if (!this._chickenTemplate) return;
+    for (let i = 0; i < count; i++) {
+      const x = (Math.random() - 0.5) * 260;
+      const z = (Math.random() - 0.5) * 260;
+      const mesh = this._chickenTemplate.clone(true);
+      const y = this.getGroundHeight(x, z) + this._chickenTemplate.userData.footOffset;
+      mesh.position.set(x, y, z);
+      mesh.rotation.y = Math.random() * Math.PI * 2;
+      this.scene.add(mesh);
+
+      this.chickens.push({
+        mesh,
+        alive: true,
+        health: 2,               // hits required to down it
+        wanderTarget: mesh.position.clone(),
+        wanderTimer: Math.random() * 3,
+        speed: 1.2 + Math.random() * 0.6,
+        fleeing: false,
+      });
     }
+  }
+
+  _updateChickens(delta, playerPos) {
+    for (const c of this.chickens) {
+      if (!c.alive) continue;
+
+      const distToPlayer = c.mesh.position.distanceTo(playerPos);
+      c.fleeing = distToPlayer < 6;
+
+      c.wanderTimer -= delta;
+      if (c.fleeing) {
+        // Move directly away from the player
+        const away = c.mesh.position.clone().sub(playerPos);
+        away.y = 0;
+        if (away.lengthSq() > 0.0001) away.normalize();
+        c.wanderTarget = c.mesh.position.clone().add(away.multiplyScalar(6));
+      } else if (c.wanderTimer <= 0) {
+        c.wanderTimer = 2 + Math.random() * 3;
+        const angle = Math.random() * Math.PI * 2;
+        const dist = 3 + Math.random() * 6;
+        c.wanderTarget = c.mesh.position.clone().add(
+          new THREE.Vector3(Math.cos(angle) * dist, 0, Math.sin(angle) * dist)
+        );
+      }
+
+      const toTarget = c.wanderTarget.clone().sub(c.mesh.position);
+      toTarget.y = 0;
+      const dist = toTarget.length();
+      if (dist > 0.2) {
+        toTarget.normalize();
+        const step = Math.min(dist, c.speed * (c.fleeing ? 1.8 : 1) * delta);
+        c.mesh.position.addScaledVector(toTarget, step);
+        c.mesh.rotation.y = Math.atan2(toTarget.x, toTarget.z);
+      }
+
+      c.mesh.position.y = this.getGroundHeight(c.mesh.position.x, c.mesh.position.z)
+        + this._chickenTemplate.userData.footOffset;
+    }
+  }
+
+  /** Damages a chicken; returns true if it died (dropping raw meat is handled by caller) */
+  hitChicken(chickenEntry, damage = 1) {
+    if (!chickenEntry.alive) return false;
+    chickenEntry.health -= damage;
+    if (chickenEntry.health <= 0) {
+      chickenEntry.alive = false;
+      chickenEntry.mesh.visible = false;
+      return true;
+    }
+    return false;
+  }
+
+  // ---------- House system ----------
+  // Multi-tier house upgrades placed as a single structure at a chosen spot.
+  // Tier 1: basic hut. Tier 2: adds a wooden floor. Tier 3: reinforced stone-trim house.
+
+  /** Places a new tier-1 house at the given position, facing yaw. */
+  placeHouse(position, yaw = 0) {
+    const mesh = this._createHouseTier(1);
     mesh.position.copy(position);
     mesh.rotation.y = yaw;
     this.scene.add(mesh);
     this.collidables.push(mesh);
-    return mesh;
+
+    const building = { type: 'house', tier: 1, mesh, position: position.clone(), yaw };
+    this.buildings.push(building);
+    return building;
   }
 
-  _createHouse() {
-    const group = new THREE.Group();
-    const wallMat = new THREE.MeshStandardMaterial({ color: 0xc9a06a, roughness: 1 });
-    const roofMat = new THREE.MeshStandardMaterial({ color: 0x8a3f2e, roughness: 1 });
+  /** Upgrades an existing house building to the next tier (rebuilds its mesh in place). */
+  upgradeHouse(building) {
+    if (building.tier >= 3) return false;
+    const idx = this.collidables.indexOf(building.mesh);
+    this.scene.remove(building.mesh);
+    if (idx !== -1) this.collidables.splice(idx, 1);
 
-    const base = new THREE.Mesh(new THREE.BoxGeometry(6, 3, 6), wallMat);
-    base.position.y = 1.5;
+    building.tier += 1;
+    const mesh = this._createHouseTier(building.tier);
+    mesh.position.copy(building.position);
+    mesh.rotation.y = building.yaw;
+    this.scene.add(mesh);
+    this.collidables.push(mesh);
+    building.mesh = mesh;
+    return true;
+  }
+
+  /** Finds the nearest house building within range, or null */
+  getNearestHouse(position, maxDist = 6) {
+    let nearest = null;
+    let nearestDist = maxDist;
+    for (const b of this.buildings) {
+      if (b.type !== 'house') continue;
+      const d = position.distanceTo(b.position);
+      if (d < nearestDist) {
+        nearest = b;
+        nearestDist = d;
+      }
+    }
+    return nearest;
+  }
+
+  _createHouseTier(tier) {
+    const group = new THREE.Group();
+    const wallMat = new THREE.MeshStandardMaterial({
+      color: tier >= 3 ? 0xb0b0ad : 0xc9a06a,
+      roughness: 1,
+    });
+    const roofMat = new THREE.MeshStandardMaterial({ color: 0x8a3f2e, roughness: 1 });
+    const trimMat = new THREE.MeshStandardMaterial({ color: 0x7a7a76, roughness: 1 });
+
+    const size = 6 + (tier - 1) * 1.5; // house grows with tier
+    const wallHeight = 3 + (tier - 1) * 0.4;
+
+    const base = new THREE.Mesh(new THREE.BoxGeometry(size, wallHeight, size), wallMat);
+    base.position.y = wallHeight / 2;
     base.castShadow = true;
     base.receiveShadow = true;
     group.add(base);
 
-    const roof = new THREE.Mesh(new THREE.ConeGeometry(4.8, 2.5, 4), roofMat);
-    roof.position.y = 4.25;
+    const roof = new THREE.Mesh(new THREE.ConeGeometry(size * 0.8, 2.5, 4), roofMat);
+    roof.position.y = wallHeight + 1.25;
     roof.rotation.y = Math.PI / 4;
     roof.castShadow = true;
     group.add(roof);
 
     const doorMat = new THREE.MeshStandardMaterial({ color: 0x4a2c17, roughness: 1 });
     const door = new THREE.Mesh(new THREE.BoxGeometry(1.2, 2, 0.15), doorMat);
-    door.position.set(0, 1, 3.05);
+    door.position.set(0, 1, size / 2 + 0.05);
     group.add(door);
 
+    if (tier >= 2) {
+      // Wooden floor deck extending past the walls
+      const floorMat = new THREE.MeshStandardMaterial({ color: 0x8a6339, roughness: 1 });
+      const floor = new THREE.Mesh(new THREE.BoxGeometry(size + 2, 0.2, size + 2), floorMat);
+      floor.position.y = 0.1;
+      floor.receiveShadow = true;
+      group.add(floor);
+    }
+
+    if (tier >= 3) {
+      // Stone trim / foundation ring
+      const trimGeo = new THREE.BoxGeometry(size + 0.4, 0.6, size + 0.4);
+      const trim = new THREE.Mesh(trimGeo, trimMat);
+      trim.position.y = 0.3;
+      trim.castShadow = true;
+      trim.receiveShadow = true;
+      group.add(trim);
+
+      // A small chimney
+      const chimney = new THREE.Mesh(new THREE.CylinderGeometry(0.3, 0.3, 1.6, 8), trimMat);
+      chimney.position.set(size * 0.25, wallHeight + 1.8, size * 0.25);
+      group.add(chimney);
+    }
+
     group.userData.buildingType = 'house';
+    group.userData.tier = tier;
     return group;
+  }
+
+  // ---------- Campfire (for cooking raw meat) ----------
+
+  placeCampfire(position, yaw = 0) {
+    const mesh = this._createCampfire();
+    mesh.position.copy(position);
+    mesh.rotation.y = yaw;
+    this.scene.add(mesh);
+    this.collidables.push(mesh);
+    const building = { type: 'campfire', mesh, position: position.clone(), yaw };
+    this.buildings.push(building);
+    return building;
+  }
+
+  getNearestCampfire(position, maxDist = 5) {
+    let nearest = null;
+    let nearestDist = maxDist;
+    for (const b of this.buildings) {
+      if (b.type !== 'campfire') continue;
+      const d = position.distanceTo(b.position);
+      if (d < nearestDist) {
+        nearest = b;
+        nearestDist = d;
+      }
+    }
+    return nearest;
   }
 
   _createCampfire() {
@@ -433,15 +643,5 @@ export class World {
 
     group.userData.buildingType = 'campfire';
     return group;
-  }
-
-  _createWall() {
-    const mat = new THREE.MeshStandardMaterial({ color: 0x9c7a4c, roughness: 1 });
-    const wall = new THREE.Mesh(new THREE.BoxGeometry(4, 2, 0.3), mat);
-    wall.position.y = 1;
-    wall.castShadow = true;
-    wall.receiveShadow = true;
-    wall.userData.buildingType = 'wall';
-    return wall;
   }
 }
